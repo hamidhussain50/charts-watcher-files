@@ -1,0 +1,10 @@
+{
+  "name": "charts-watcher",
+  "main": "worker.js",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "triggers": { "crons": ["* * * * *"] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "charts-alerts", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ]
+}

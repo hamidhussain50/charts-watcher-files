@@ -153,6 +153,7 @@ function rulesAt(b, hd, R) {
 const lastClosed = (tf, now) => tf === "1w" ? mondayOf(now) - TFMS[tf] : Math.floor(now / TFMS[tf]) * TFMS[tf] - TFMS[tf];
 /* null = the closed candle has not arrived yet. ok = tell the person now. */
 async function setupSignal(a, now) {
+  if (a.kind === "candle") return candleSignal(a, now);
   const T = TFMS[a.tf], want = lastClosed(a.tf, now), H = HTF[a.tf]; let bars, feed, err;
   for (const f of a.feeds) { try { bars = await fetchBars(f, a.tf, 300); feed = f; if (bars.length >= 120) break; } catch (e) { err = e; } }
   if (!bars) throw err || new Error("no prices");
@@ -168,7 +169,21 @@ async function setupSignal(a, now) {
   const r = rulesAt(closed, d, a.R), price = bars[bars.length - 1].c, moved = r.ok ? (price - r.entry) * r.dir / r.risk : 0;
   return { t: want, price, d, sig: r.ok ? r : null, ok: r.ok && moved > -1 && moved <= .5 && now - want - T <= Math.min(T, 9e5) };
 }
+/* Candle alerts: the last closed candle finished above its open (bullish) or below it (bearish). */
+async function candleSignal(a, now) {
+  const T = TFMS[a.tf], want = lastClosed(a.tf, now); let bars, err;
+  for (const f of a.feeds) { try { bars = await fetchBars(f, a.tf, 4); if (bars.length) break; } catch (e) { err = e; } }
+  if (!bars) throw err || new Error("no prices");
+  const b = bars.find(x => x.t === want); if (!b) return null;
+  const dir = Math.sign(b.c - b.o);
+  return { t: want, price: bars[bars.length - 1].c, candle: b, ok: dir === a.dir && now - want - T <= Math.min(T, 9e5) };
+}
+const setupDone = a => a.rep === "once" && a.sig > 0 && a.sig + TFMS[a.tf] > a.armed; // an "once" alert that has already rung
 function setupText(a, s) {
+  if (a.kind === "candle") {
+    const b = s.candle, f = p => fmtP(p, a.dec);
+    return { title: `${a.name} ${a.tf} candle closed ${a.dir > 0 ? "BULLISH" : "BEARISH"}`, text: `Open ${f(b.o)}, close ${f(b.c)} (${b.c >= b.o ? "+" : ""}${((b.c / b.o - 1) * 100).toFixed(2)}%)\nHigh ${f(b.h)}, low ${f(b.l)}\nPrice now ${f(s.price)}` };
+  }
   const g = s.sig, L = g.dir > 0, f = p => fmtP(p, a.dec), H = HTF[a.tf];
   return { title: `${L ? "BUY" : "SELL"} ${a.name} ${a.tf}: all setup rules met`, text: `Entry near ${f(g.entry)} (market)\nStop loss ${f(g.sl)}\nTake profit ${f(g.tp)} (${g.R}R)\nPrice now ${f(s.price)}\nSkip it if price is ${L ? "above" : "below"} ${f(g.entry + g.dir * .5 * g.risk)}${H ? `\n${H} is ${s.d > 0 ? "bullish" : "bearish"}` : ""}` };
 }
@@ -234,7 +249,7 @@ async function signal(DB, a, sig, m) {
 /* Setup alerts: each is checked once per closed candle, two per pass to stay inside the free plan. */
 async function checkSetups(DB, errs) {
   const { results } = await DB.prepare("SELECT * FROM setups").all(), now = Date.now();
-  const on = results.map(r => ({ ...JSON.parse(r.j), chk: r.chk || 0, sig0: r.sig || 0 })).filter(a => a.on && !a.del);
+  const on = results.map(r => ({ ...JSON.parse(r.j), chk: r.chk || 0, sig0: r.sig || 0, sig: r.sig || 0 })).filter(a => a.on && !a.del && !setupDone(a));
   const due = on.map(a => ({ a, want: lastClosed(a.tf, now), T: TFMS[a.tf] })).filter(x => x.want > x.a.chk && x.want + x.T > x.a.armed && now - x.want - x.T > 2000).sort((x, y) => x.a.chk - y.a.chk).slice(0, 2);
   for (const { a, want, T } of due) {
     let done = true;
@@ -295,7 +310,7 @@ export default {
         await env.DB.prepare("DELETE FROM setups WHERE json_extract(j,'$.del')=1 AND u<?").bind(Date.now() - 60 * 864e5).run();
         const su = (await env.DB.prepare("SELECT id,sig,last FROM setups WHERE sig>0 AND last IS NOT NULL").all()).results;
         const { results } = await env.DB.prepare("SELECT id,fired,price FROM alerts WHERE fired>0").all();
-        return reply({ ok: true, v: 3, now: Date.now(), setups: su, state: results, status: await getMeta(env.DB, "status"), tested: await getMeta(env.DB, "tested") });
+        return reply({ ok: true, v: 4, now: Date.now(), setups: su, state: results, status: await getMeta(env.DB, "status"), tested: await getMeta(env.DB, "tested") });
       }
       if (path === "/fire") {
         const r = await env.DB.prepare("SELECT * FROM alerts WHERE id=?").bind(String(b.id)).first();

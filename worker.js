@@ -154,6 +154,7 @@ const lastClosed = (tf, now) => tf === "1w" ? mondayOf(now) - TFMS[tf] : Math.fl
 /* null = the closed candle has not arrived yet. ok = tell the person now. */
 async function setupSignal(a, now) {
   if (a.kind === "candle") return candleSignal(a, now);
+  if (a.kind === "conf") return confSignal(a, now);
   const T = TFMS[a.tf], want = lastClosed(a.tf, now), H = HTF[a.tf]; let bars, feed, err;
   for (const f of a.feeds) { try { bars = await fetchBars(f, a.tf, 300); feed = f; if (bars.length >= 120) break; } catch (e) { err = e; } }
   if (!bars) throw err || new Error("no prices");
@@ -178,8 +179,33 @@ async function candleSignal(a, now) {
   const dir = Math.sign(b.c - b.o);
   return { t: want, price: bars[bars.length - 1].c, candle: b, ok: dir === a.dir && now - want - T <= Math.min(T, 9e5) };
 }
+/* Confirmed entry: price comes to the area (hi..lo), then the first candle that closes in the plan's direction is the entry.
+   Without a stop of its own, the plan uses the low (long) or high (short) made since the area was reached. */
+function confLevels(a, close, ext) { const e = close, s = a.sl || ext, r = (e - s) * a.dir; return { e, s, t: a.tp || (r > 0 && a.tr ? +(e + a.dir * a.tr * r).toFixed(a.dec) : 0) }; }
+async function confSignal(a, now) {
+  const T = TFMS[a.tf], want = lastClosed(a.tf, now), f = a.feeds[0], n = Math.min(1000, Math.ceil((now - a.armed) / T) + 3), all = await fetchBars(f, a.tf, n);
+  const bars = all.filter(b => b.t + T > a.armed && b.t + T <= now); if (!bars.length || bars[bars.length - 1].t < want) return null;
+  let ref = a.p0, on = false, ext = 0;
+  for (const b of bars) {
+    let lo = b.l, hi = b.h;
+    if (b.t < a.armed && lo <= a.hi && hi >= a.lo) { // this candle was already running when the plan was saved: look only at what came after
+let x = []; const end = b.t + T; for (const q of T > 144e5 ? ["5m", "1h"] : ["1m", "15m"]) { const Z = TFMS[q]; x = (await fetchBars(f, q, Math.min(1000, Math.ceil((end - a.armed) / Z) + 1), end)).filter(y => y.t > a.armed - Z && y.t < end); if (x.length) break; }
+      lo = Math.min(b.c, ...x.map(y => y.l)); hi = Math.max(b.c, ...x.map(y => y.h));
+    } else if (b.t < a.armed) { lo = hi = b.c; }
+    lo = Math.min(lo, ref); hi = Math.max(hi, ref); ref = b.c;
+    if (!on && lo <= a.hi && hi >= a.lo) on = true; if (!on) continue;
+    ext = a.dir > 0 ? Math.min(ext || lo, lo) : Math.max(ext, hi);
+    if (a.sl && (a.dir > 0 ? lo <= a.sl : hi >= a.sl)) return { t: want, ok: false, dead: true };
+    if (Math.sign(b.c - b.o) === a.dir) return { t: want, price: all[all.length - 1].c, candle: b, ...confLevels(a, b.c, ext), ok: b.t === want && now - want - T <= Math.min(T, 9e5) };
+  }
+  return { t: want, ok: false, touched: on };
+}
 const setupDone = a => a.rep === "once" && a.sig > 0 && a.sig + TFMS[a.tf] > a.armed; // an "once" alert that has already rung
 function setupText(a, s) {
+  if (a.kind === "conf") {
+    const f = p => fmtP(p, a.dec), L = a.dir > 0;
+    return { title: `${L ? "LONG" : "SHORT"} ${a.name} confirmed on ${a.tf}`, text: `Price came to your area and the ${a.tf} candle closed ${L ? "bullish" : "bearish"}.\nEntry near ${f(s.e)}\nStop ${f(s.s)}${a.sl ? "" : ` (${L ? "low" : "high"} made in your area)`}${s.t ? `\nTarget ${f(s.t)}${a.tp ? "" : ` (${a.tr}R)`}` : ""}\nPrice now ${f(s.price)}` };
+  }
   if (a.kind === "candle") {
     const b = s.candle, f = p => fmtP(p, a.dec);
     return { title: `${a.name} ${a.tf} candle closed ${a.dir > 0 ? "BULLISH" : "BEARISH"}`, text: `Open ${f(b.o)}, close ${f(b.c)} (${b.c >= b.o ? "+" : ""}${((b.c / b.o - 1) * 100).toFixed(2)}%)\nHigh ${f(b.h)}, low ${f(b.l)}\nPrice now ${f(s.price)}` };
@@ -310,7 +336,7 @@ export default {
         await env.DB.prepare("DELETE FROM setups WHERE json_extract(j,'$.del')=1 AND u<?").bind(Date.now() - 60 * 864e5).run();
         const su = (await env.DB.prepare("SELECT id,sig,last FROM setups WHERE sig>0 AND last IS NOT NULL").all()).results;
         const { results } = await env.DB.prepare("SELECT id,fired,price FROM alerts WHERE fired>0").all();
-        return reply({ ok: true, v: 4, now: Date.now(), setups: su, state: results, status: await getMeta(env.DB, "status"), tested: await getMeta(env.DB, "tested") });
+        return reply({ ok: true, v: 5, now: Date.now(), setups: su, state: results, status: await getMeta(env.DB, "status"), tested: await getMeta(env.DB, "tested") });
       }
       if (path === "/fire") {
         const r = await env.DB.prepare("SELECT * FROM alerts WHERE id=?").bind(String(b.id)).first();
